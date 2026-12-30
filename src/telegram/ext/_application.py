@@ -235,6 +235,7 @@ class Application(
     __slots__ = (
         (
             "__create_task_tasks",
+            "__stopping",
             "__update_fetcher_task",
             "__update_persistence_event",
             "__update_persistence_lock",
@@ -344,6 +345,7 @@ class Application(
         # A number of low-level helpers for the internal logic
         self._initialized = False
         self._running = False
+        self.__stopping = False
         self._job_queue: JQ = job_queue
         self.__update_fetcher_task: asyncio.Task | None = None
         self.__update_persistence_task: asyncio.Task | None = None
@@ -659,35 +661,40 @@ class Application(
             raise RuntimeError("This Application is not running!")
 
         self._running = False
+        self.__stopping = True
         self.__stop_running_marker.clear()
         _LOGGER.info("Application is stopping. This might take a moment.")
 
-        # Stop listening for new updates and handle all pending ones
-        if self.__update_fetcher_task:
-            if self.__update_fetcher_task.done():
-                try:
-                    self.__update_fetcher_task.result()
-                except BaseException as exc:
-                    _LOGGER.critical(
-                        "Fetching updates was aborted due to %r. Suppressing "
-                        "exception to ensure graceful shutdown.",
-                        exc,
-                        exc_info=True,
-                    )
-            else:
-                await self.update_queue.put(_STOP_SIGNAL)
-                _LOGGER.debug("Waiting for update_queue to join")
-                await self.update_queue.join()
-                await self.__update_fetcher_task
-        _LOGGER.debug("Application stopped fetching of updates.")
+        try:
+            # Stop listening for new updates and handle all pending ones
+            if self.__update_fetcher_task:
+                if self.__update_fetcher_task.done():
+                    try:
+                        self.__update_fetcher_task.result()
+                    except BaseException as exc:
+                        _LOGGER.critical(
+                            "Fetching updates was aborted due to %r. Suppressing "
+                            "exception to ensure graceful shutdown.",
+                            exc,
+                            exc_info=True,
+                        )
+                else:
+                    await self.update_queue.put(_STOP_SIGNAL)
+                    _LOGGER.debug("Waiting for update_queue to join")
+                    await self.update_queue.join()
+                    await self.__update_fetcher_task
+            _LOGGER.debug("Application stopped fetching of updates.")
 
-        if self._job_queue:
-            _LOGGER.debug("Waiting for running jobs to finish")
-            await self._job_queue.stop(wait=True)  # type: ignore[union-attr]
-            _LOGGER.debug("JobQueue stopped")
+            if self._job_queue:
+                _LOGGER.debug("Waiting for running jobs to finish")
+                await self._job_queue.stop(wait=True)  # type: ignore[union-attr]
+                _LOGGER.debug("JobQueue stopped")
 
-        _LOGGER.debug("Waiting for `create_task` calls to be processed")
-        await asyncio.gather(*self.__create_task_tasks, return_exceptions=True)
+            _LOGGER.debug("Waiting for `create_task` calls to be processed")
+            while self.__create_task_tasks:
+                await asyncio.gather(*self.__create_task_tasks, return_exceptions=True)
+        finally:
+            self.__stopping = False
 
         # Make sure that this is the *last* step of stopping the application!
         if self.persistence and self.__update_persistence_task:
@@ -1137,7 +1144,7 @@ class Application(
             name=name,
         )
 
-        if self.running:
+        if self.running or self.__stopping:
             self.__create_task_tasks.add(task)
             task.add_done_callback(self.__create_task_done_callback)
         else:
